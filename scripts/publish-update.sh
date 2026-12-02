@@ -1,11 +1,21 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+# Local secrets (gitignored). Export ADMIN_TOKEN or put it in .env.
+if [ -f "$ROOT_DIR/.env" ]; then
+  set -a
+  # shellcheck disable=SC1091
+  . "$ROOT_DIR/.env"
+  set +a
+fi
+
 VERSION="${1:-}"
 NOTES="${2:-Nexshell $VERSION release}"
 BASE_URL="${BASE_URL:-https://nexshell-updates.crdsyntax.workers.dev}"
 OUT_DIR="${OUT_DIR:-update-dist}"
-ADMIN_TOKEN="${ADMIN_TOKEN:-MHOqtbujTAVy7vsQZ9GE0SUW6rXJlzYf1LDocidKk4ne5CNP}"
+ADMIN_TOKEN="${ADMIN_TOKEN:-}"
 KEY_PATH="${KEY_PATH:-$HOME/.tauri/nexshell.key}"
 
 if [ -z "$VERSION" ]; then
@@ -13,7 +23,6 @@ if [ -z "$VERSION" ]; then
   exit 1
 fi
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
 SKIP_BUILD="${SKIP_BUILD:-0}"
@@ -90,4 +99,6 @@ echo "Done staging update in $OUT_DIR."
 if [ -n "$ADMIN_TOKEN" ]; then
   echo "Uploading to $BASE_URL ..."
   node ../nexshell-updates/scripts/upload.mjs --dir "$OUT_DIR" --url "$BASE_URL" --token "$ADMIN_TOKEN"
+else
+  echo "ADMIN_TOKEN is not set; update staged locally without uploading." >&2
 fi
