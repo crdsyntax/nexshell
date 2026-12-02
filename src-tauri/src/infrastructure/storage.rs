@@ -9,13 +9,14 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 type HmacSha256 = Hmac<Sha256>;
 
 pub const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
+#[allow(clippy::too_many_arguments)]
 pub fn compute_record_hash(
     prev_hash: &str,
     timestamp: i64,
@@ -48,9 +49,19 @@ pub fn compute_record_hash(
     hasher.update(b"\n");
     hasher.update(status.as_bytes());
     hasher.update(b"\n");
-    hasher.update(exit_code.map(|v| v.to_string()).unwrap_or_default().as_bytes());
+    hasher.update(
+        exit_code
+            .map(|v| v.to_string())
+            .unwrap_or_default()
+            .as_bytes(),
+    );
     hasher.update(b"\n");
-    hasher.update(duration_ms.map(|v| v.to_string()).unwrap_or_default().as_bytes());
+    hasher.update(
+        duration_ms
+            .map(|v| v.to_string())
+            .unwrap_or_default()
+            .as_bytes(),
+    );
     hasher.update(b"\n");
     hasher.update(output.unwrap_or("").as_bytes());
     hasher.update(b"\n");
@@ -87,7 +98,11 @@ fn load_or_generate_signing_key(db_path: &Path) -> [u8; 32] {
     let mut key = [0u8; 32];
     rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut key);
     if let Err(e) = std::fs::write(&key_path, key) {
-        tracing::warn!("Failed to persist forensic signing key to {}: {}", key_path.display(), e);
+        tracing::warn!(
+            "Failed to persist forensic signing key to {}: {}",
+            key_path.display(),
+            e
+        );
     }
     restrict_database_permissions(&key_path);
     key
@@ -95,6 +110,18 @@ fn load_or_generate_signing_key(db_path: &Path) -> [u8; 32] {
 
 const SCHEMA_VERSION: i64 = 1;
 const DEFAULT_LOG_RETENTION: u32 = 10_000;
+
+/// Checkpoints a closed database file (`-wal` into the main file) before it is
+/// hashed, backed up or replaced at startup.
+pub fn checkpoint_database_file(path: &Path) -> AppResult<()> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let conn = Connection::open(path)?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    Ok(())
+}
 
 #[derive(Debug, Deserialize)]
 struct LegacyStoreFile {
@@ -116,6 +143,7 @@ pub struct Storage {
     path: PathBuf,
     conn: Mutex<Connection>,
     signing_key: [u8; 32],
+    write_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl Storage {
@@ -138,6 +166,7 @@ impl Storage {
             path: path.to_path_buf(),
             conn: Mutex::new(conn),
             signing_key,
+            write_hook: Mutex::new(None),
         };
         storage.init_schema()?;
         restrict_database_permissions(path);
@@ -155,6 +184,102 @@ impl Storage {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Registers a non-blocking notification fired after every committed write.
+    /// Cloud auto-sync uses it to debounce uploads.
+    pub fn set_write_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        if let Ok(mut slot) = self.write_hook.lock() {
+            *slot = Some(hook);
+        }
+    }
+
+    fn notify_write(&self) {
+        if let Ok(slot) = self.write_hook.lock() {
+            if let Some(hook) = slot.as_ref() {
+                hook();
+            }
+        }
+    }
+
+    /// Consistent copy of the live database (`VACUUM INTO`), safe while WAL is
+    /// active. The caller owns `target` and must not exist beforehand.
+    pub fn snapshot_to(&self, target: &Path) -> AppResult<()> {
+        if target.exists() {
+            return Err(AppError::Storage(format!(
+                "snapshot target {} already exists",
+                target.display()
+            )));
+        }
+        let conn = self.lock()?;
+        conn.execute("VACUUM INTO ?1", params![target.to_string_lossy()])?;
+        drop(conn);
+        restrict_database_permissions(target);
+        Ok(())
+    }
+
+    /// Replaces the live database file with `staged` (a validated snapshot),
+    /// checkpointing and keeping a `*.pre-pull-<epoch>` backup. The pooled
+    /// connection is reopened against the new file.
+    pub fn replace_database(&self, staged: &Path) -> AppResult<Option<PathBuf>> {
+        let mut conn = self.lock()?;
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+
+        let backup = if self.path.exists() {
+            let epoch = Utc::now().timestamp();
+            let name = self
+                .path
+                .file_name()
+                .map(|value| value.to_string_lossy().to_string())
+                .unwrap_or_else(|| "nexshell.db".to_string());
+            let backup = self.path.with_file_name(format!("{name}.pre-pull-{epoch}"));
+            std::fs::copy(&self.path, &backup).map_err(|error| {
+                AppError::Storage(format!(
+                    "cannot back up the local database to {}: {error}",
+                    backup.display()
+                ))
+            })?;
+            restrict_database_permissions(&backup);
+            Some(backup)
+        } else {
+            None
+        };
+
+        let placeholder = Connection::open_in_memory()?;
+        let old = std::mem::replace(&mut *conn, placeholder);
+        drop(old);
+        remove_sidecars(&self.path);
+
+        if let Err(error) = std::fs::copy(staged, &self.path) {
+            let _ = reopen_connection(&self.path, &mut conn);
+            return Err(AppError::Storage(format!(
+                "cannot install the downloaded snapshot: {error}"
+            )));
+        }
+        restrict_database_permissions(&self.path);
+
+        if let Err(error) = reopen_connection(&self.path, &mut conn) {
+            return Err(AppError::Storage(format!(
+                "the downloaded snapshot cannot be opened: {error}"
+            )));
+        }
+        Ok(backup)
+    }
+
+    /// True when the database holds user data (profiles, hosts, audits or
+    /// execution logs). Used to refuse a pull that would discard local work.
+    pub fn has_user_data(&self) -> AppResult<bool> {
+        let conn = self.lock()?;
+        let count: i64 = conn.query_row(
+            "SELECT
+                (SELECT COUNT(*) FROM profiles)
+              + (SELECT COUNT(*) FROM known_hosts)
+              + (SELECT COUNT(*) FROM security_audits)
+              + (SELECT COUNT(*) FROM execution_logs)",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(count > 0)
     }
 
     fn init_schema(&self) -> AppResult<()> {
@@ -229,11 +354,26 @@ impl Storage {
             );
             CREATE INDEX IF NOT EXISTS idx_cron_backups_profile ON cron_backups (profile_id, id DESC);",
         )?;
-        let _ = conn.execute("ALTER TABLE execution_logs ADD COLUMN prev_hash TEXT NOT NULL DEFAULT ''", []);
-        let _ = conn.execute("ALTER TABLE execution_logs ADD COLUMN record_hash TEXT NOT NULL DEFAULT ''", []);
-        let _ = conn.execute("ALTER TABLE execution_logs ADD COLUMN signature TEXT NOT NULL DEFAULT ''", []);
-        let _ = conn.execute("CREATE INDEX IF NOT EXISTS idx_logs_record_hash ON execution_logs (record_hash)", []);
-        let _ = conn.execute("CREATE INDEX IF NOT EXISTS idx_logs_prev_hash ON execution_logs (prev_hash)", []);
+        let _ = conn.execute(
+            "ALTER TABLE execution_logs ADD COLUMN prev_hash TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE execution_logs ADD COLUMN record_hash TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE execution_logs ADD COLUMN signature TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_logs_record_hash ON execution_logs (record_hash)",
+            [],
+        );
+        let _ = conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_logs_prev_hash ON execution_logs (prev_hash)",
+            [],
+        );
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Ok(())
     }
@@ -406,6 +546,7 @@ impl Storage {
         )?;
         drop(conn);
         restrict_database_permissions(&self.path);
+        self.notify_write();
         Ok(())
     }
 
@@ -414,6 +555,7 @@ impl Storage {
         let changed = conn.execute("DELETE FROM profiles WHERE id = ?1", params![id])?;
         drop(conn);
         restrict_database_permissions(&self.path);
+        self.notify_write();
         Ok(changed > 0)
     }
 
@@ -441,6 +583,7 @@ impl Storage {
         )?;
         drop(conn);
         restrict_database_permissions(&self.path);
+        self.notify_write();
         Ok(())
     }
 
@@ -505,6 +648,7 @@ impl Storage {
         let id = conn.last_insert_rowid();
         drop(conn);
         restrict_database_permissions(&self.path);
+        self.notify_write();
         Ok(id)
     }
 
@@ -713,7 +857,10 @@ impl Storage {
                 json
             ],
         )?;
-        Ok(conn.last_insert_rowid())
+        let id = conn.last_insert_rowid();
+        drop(conn);
+        self.notify_write();
+        Ok(id)
     }
 
     pub fn list_cron_backups(
@@ -824,6 +971,8 @@ impl Storage {
             "DELETE FROM security_audits WHERE id NOT IN (SELECT id FROM security_audits ORDER BY id DESC LIMIT 100)",
             [],
         )?;
+        drop(conn);
+        self.notify_write();
         Ok(id)
     }
 
@@ -891,6 +1040,7 @@ impl Storage {
         };
         drop(conn);
         restrict_database_permissions(&self.path);
+        self.notify_write();
         Ok(changed)
     }
 
@@ -904,6 +1054,7 @@ impl Storage {
         )?;
         drop(conn);
         restrict_database_permissions(&self.path);
+        self.notify_write();
         Ok(changed)
     }
 
@@ -912,6 +1063,25 @@ impl Storage {
             .lock()
             .map_err(|_| AppError::Storage("SQLite connection lock poisoned".into()))
     }
+}
+
+fn remove_sidecars(path: &Path) {
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = PathBuf::from(format!("{}{suffix}", path.to_string_lossy()));
+        let _ = std::fs::remove_file(sidecar);
+    }
+}
+
+fn reopen_connection(path: &Path, slot: &mut Connection) -> AppResult<()> {
+    let fresh = Connection::open(path)?;
+    fresh.busy_timeout(Duration::from_secs(5))?;
+    fresh.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA foreign_keys = ON;
+         PRAGMA synchronous = NORMAL;",
+    )?;
+    *slot = fresh;
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -1023,6 +1193,39 @@ mod tests {
             reopened.known_host("10.0.0.1", 22).as_deref(),
             Some("SHA256:xyz")
         );
+    }
+
+    #[test]
+    fn snapshots_and_restores_the_live_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = test_storage(&dir);
+        let profile = ConnectionProfile {
+            id: "abc".into(),
+            name: "prod".into(),
+            host: "10.0.0.1".into(),
+            ..Default::default()
+        };
+        storage.upsert(profile, None).unwrap();
+
+        let staging = tempfile::tempdir_in(dir.path()).unwrap();
+        let snapshot = staging.path().join("snapshot.db");
+        storage.snapshot_to(&snapshot).unwrap();
+        assert!(crate::infrastructure::cloud::validate_snapshot_file(&snapshot).is_ok());
+
+        storage.delete("abc").unwrap();
+        assert!(storage.list_stored().is_empty());
+
+        let backup = storage
+            .replace_database(&snapshot)
+            .unwrap()
+            .expect("pre-pull backup");
+        assert!(backup.exists());
+        assert_eq!(storage.list_stored().len(), 1);
+
+        // The connection was reopened against the replacement file.
+        storage.remember_host("10.0.0.1", 22, "SHA256:abc").unwrap();
+        assert!(storage.known_host("10.0.0.1", 22).is_some());
+        assert!(storage.has_user_data().unwrap());
     }
 
     #[test]

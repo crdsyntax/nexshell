@@ -56,7 +56,10 @@ impl DbAuth {
             ));
         }
         if let Some(auth_db) = &self.auth_db {
-            if auth_db.chars().any(|c| c.is_control() || c == '\'' || c == '"') {
+            if auth_db
+                .chars()
+                .any(|c| c.is_control() || c == '\'' || c == '"')
+            {
                 return Err(AppError::Validation(
                     "database auth source must not contain control characters or quotes".into(),
                 ));
@@ -104,7 +107,10 @@ fn js_string(value: &str) -> String {
     format!("\"{escaped}\"")
 }
 
-async fn mongo_client_binary(pools: &PoolManager, profile: &ConnectionProfile) -> AppResult<String> {
+async fn mongo_client_binary(
+    pools: &PoolManager,
+    profile: &ConnectionProfile,
+) -> AppResult<String> {
     let output = pools
         .execute_silent(
             &profile.id,
@@ -120,7 +126,8 @@ async fn mongo_client_binary(pools: &PoolManager, profile: &ConnectionProfile) -
         .map(str::to_string)
         .ok_or_else(|| {
             AppError::NotFound(
-                "no mongosh or mongo client found on the host; install mongosh to manage MongoDB".into(),
+                "no mongosh or mongo client found on the host; install mongosh to manage MongoDB"
+                    .into(),
             )
         })?;
     Ok(binary)
@@ -288,7 +295,10 @@ echo "$s""#,
         let js = "print(JSON.stringify({ version: db.version(), hostname: (db.runCommand({ hello: 1 }).me || 'localhost') }))";
         let command = mongo_auth_command(profile, &binary, auth, js)?;
 
-        match pools.execute_sensitive(&profile.id, &command, DB_TIMEOUT).await {
+        match pools
+            .execute_sensitive(&profile.id, &command, DB_TIMEOUT)
+            .await
+        {
             Ok(output) if output.success() => {
                 let parsed: Option<serde_json::Value> = output
                     .stdout
@@ -408,7 +418,11 @@ echo "$s""#,
     ) -> AppResult<Vec<DbUser>> {
         let binary = mongo_client_binary(pools, profile).await?;
         let target_db = auth.auth_db.as_deref().unwrap_or("admin").trim();
-        let target_db = if target_db.is_empty() { "admin" } else { target_db };
+        let target_db = if target_db.is_empty() {
+            "admin"
+        } else {
+            target_db
+        };
         let target_db_js = js_string(target_db);
         let user_js = js_string(auth.user.trim());
 
@@ -893,7 +907,10 @@ echo "$s""#,
             error: if ok {
                 None
             } else if stderr.is_empty() {
-                Some(format!("MongoDB login test failed (exit {})", output.exit_status))
+                Some(format!(
+                    "MongoDB login test failed (exit {})",
+                    output.exit_status
+                ))
             } else {
                 Some(stderr)
             },
@@ -997,7 +1014,8 @@ mod tests {
             engine: Some("mongodb".into()),
             auth_db: Some("admin".into()),
         };
-        let cmd = mongo_auth_command(&profile, "/usr/bin/mongosh", &mongo_auth, "db.version()").unwrap();
+        let cmd =
+            mongo_auth_command(&profile, "/usr/bin/mongosh", &mongo_auth, "db.version()").unwrap();
         assert!(cmd.contains("/usr/bin/mongosh"));
         assert!(cmd.contains("--host '127.0.0.1' --port 27017"));
         assert!(cmd.contains("-u 'admin' -p 'p@ssword' --authenticationDatabase 'admin'"));

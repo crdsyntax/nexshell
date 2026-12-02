@@ -402,7 +402,6 @@ fn parse_rule(line: &str, source: &str) -> Option<SudoRule> {
     })
 }
 
-
 fn collect_sections(output: &str) -> std::collections::HashMap<String, Vec<String>> {
     let mut sections: std::collections::HashMap<String, Vec<String>> =
         std::collections::HashMap::new();

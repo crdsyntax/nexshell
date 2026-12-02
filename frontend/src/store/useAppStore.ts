@@ -1,6 +1,8 @@
 import { create } from 'zustand'
 import type { AccentPalette, ThemeType } from '@/lib/themes'
 import type {
+  CloudConfigView,
+  CloudStatus,
   EphemeralDatabase,
   MetricsHistory,
   MetricsSnapshot,
@@ -51,6 +53,8 @@ interface AppStore {
   uiFontFamily: string
   uiFontSize: number
   borderRadius: number
+  cloudConfig: CloudConfigView | null
+  cloudStatus: CloudStatus | null
 
   setProfiles: (profiles: Profile[]) => void
   upsertProfile: (profile: Profile) => void
@@ -96,6 +100,8 @@ interface AppStore {
   setUiFontFamily: (family: string) => void
   setUiFontSize: (size: number) => void
   setBorderRadius: (radius: number) => void
+  setCloudConfig: (config: CloudConfigView | null) => void
+  setCloudStatus: (status: CloudStatus | null) => void
 }
 
 const EMPTY_HISTORY: MetricsHistory = { cpu: [], mem: [], rx: [], tx: [] }
@@ -132,6 +138,8 @@ export const useAppStore = create<AppStore>((set, get) => ({
   uiFontFamily: (typeof window !== 'undefined' && localStorage.getItem('nexshell.fontFamily')) || "'Inter Tight', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif",
   uiFontSize: (typeof window !== 'undefined' && Number(localStorage.getItem('nexshell.fontSize'))) || 12.5,
   borderRadius: (typeof window !== 'undefined' && Number(localStorage.getItem('nexshell.borderRadius'))) || 10,
+  cloudConfig: null,
+  cloudStatus: null,
 
   setProfiles: (profiles) =>
     set((state) => {
@@ -601,4 +609,6 @@ export const useAppStore = create<AppStore>((set, get) => ({
     } catch {}
     set({ borderRadius })
   },
+  setCloudConfig: (cloudConfig) => set({ cloudConfig }),
+  setCloudStatus: (cloudStatus) => set({ cloudStatus }),
 }))

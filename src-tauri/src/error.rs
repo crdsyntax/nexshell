@@ -22,6 +22,8 @@ pub enum AppError {
     Remote(String),
     #[error("Terminal error: {0}")]
     Terminal(String),
+    #[error("Cloud sync error: {0}")]
+    Cloud(String),
     #[error("{code}: {message}")]
     Share { code: &'static str, message: String },
 }

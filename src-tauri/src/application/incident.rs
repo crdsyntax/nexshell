@@ -256,7 +256,12 @@ if command -v fail2ban-client >/dev/null 2>&1; then
 fi
 "####;
         let output = pools
-            .execute_with_category(&profile.id, &as_root(profile, script), ACTION_TIMEOUT, "incident")
+            .execute_with_category(
+                &profile.id,
+                &as_root(profile, script),
+                ACTION_TIMEOUT,
+                "incident",
+            )
             .await?;
         let mut ips: Vec<String> = Vec::new();
         for line in output.stdout.lines() {

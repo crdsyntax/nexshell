@@ -385,7 +385,9 @@ exit 0
     ) -> AppResult<SignedForensicManifest> {
         let sessions = Self::sessions(pools, profile).await?;
         let attempts = Self::auth_attempts(pools, profile, Some(200)).await?;
-        let artifacts = Self::artifacts(pools, profile, "/tmp").await.unwrap_or_default();
+        let artifacts = Self::artifacts(pools, profile, "/tmp")
+            .await
+            .unwrap_or_default();
         let chain_report = storage.verify_log_chain()?;
 
         let sessions_json = serde_json::to_string(&sessions)?;
@@ -395,14 +397,27 @@ exit 0
         let hash_content = |data: &str| -> String {
             let mut hasher = Sha256::new();
             hasher.update(data.as_bytes());
-            hasher.finalize().iter().map(|b| format!("{:02x}", b)).collect()
+            hasher
+                .finalize()
+                .iter()
+                .map(|b| format!("{:02x}", b))
+                .collect()
         };
 
         let mut evidence_hashes = std::collections::HashMap::new();
         evidence_hashes.insert("sessions_sha256".to_string(), hash_content(&sessions_json));
-        evidence_hashes.insert("auth_attempts_sha256".to_string(), hash_content(&attempts_json));
-        evidence_hashes.insert("artifacts_sha256".to_string(), hash_content(&artifacts_json));
-        evidence_hashes.insert("chain_head_hash".to_string(), chain_report.latest_hash.clone());
+        evidence_hashes.insert(
+            "auth_attempts_sha256".to_string(),
+            hash_content(&attempts_json),
+        );
+        evidence_hashes.insert(
+            "artifacts_sha256".to_string(),
+            hash_content(&artifacts_json),
+        );
+        evidence_hashes.insert(
+            "chain_head_hash".to_string(),
+            chain_report.latest_hash.clone(),
+        );
 
         let manifest_id = uuid::Uuid::new_v4().to_string();
         let now = chrono::Utc::now().timestamp();
@@ -527,7 +542,9 @@ fn parse_who_line(line: &str) -> Option<SessionEntry> {
         String::new()
     };
 
-    let start = fields[2..fields.len().saturating_sub(if !from.is_empty() { 1 } else { 0 })]
+    let start = fields[2..fields
+        .len()
+        .saturating_sub(if !from.is_empty() { 1 } else { 0 })]
         .iter()
         .filter(|token| !matches!(**token, "." | "+" | "-") && token.parse::<u32>().is_err())
         .copied()

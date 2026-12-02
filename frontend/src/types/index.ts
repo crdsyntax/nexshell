@@ -1047,3 +1047,70 @@ export interface ShareTarget {
   database?: DbTarget | null
   dbPassword?: string
 }
+
+export type CloudMode = 'local' | 'cloud'
+
+export interface CloudConfigView {
+  mode: CloudMode
+  baseUrl: string
+  dbName: string
+  autoSync: boolean
+  caPemPath: string
+  lastVersion: number
+  lastSha256: string
+  lastSyncedAt: string
+  hasToken: boolean
+}
+
+export interface CloudConfigInput {
+  mode: CloudMode
+  baseUrl: string
+  dbName: string
+  autoSync: boolean
+  caPemPath: string
+  token?: string
+  clearToken: boolean
+}
+
+export interface CloudRemoteDatabase {
+  name: string
+  bytes: number
+  sha256: string
+  version: number
+  updatedAt: string
+  updatedBy: string
+}
+
+export interface CloudTestResult {
+  baseUrl: string
+  service: string
+  serverVersion: number
+  databaseCount: number
+  remote: CloudRemoteDatabase | null
+}
+
+export interface CloudStatus {
+  mode: CloudMode
+  baseUrl: string
+  dbName: string
+  autoSync: boolean
+  hasToken: boolean
+  lastVersion: number
+  lastSha256: string
+  lastSyncedAt: string
+  localSha256: string
+  localBytes: number
+  localChanges: boolean
+  remote: CloudRemoteDatabase | null
+  reachable: boolean
+  error: string | null
+}
+
+export type CloudPushOutcome =
+  | { kind: 'pushed'; version: number; sha256: string; syncedAt: string }
+  | { kind: 'unchanged'; version: number; sha256: string }
+  | { kind: 'conflict'; remoteVersion: number; remoteSha256: string; remoteUpdatedAt: string }
+
+export type CloudPullOutcome =
+  | { kind: 'pulled'; version: number; sha256: string; backupPath: string | null }
+  | { kind: 'upToDate'; version: number; sha256: string }

@@ -890,10 +890,12 @@ fn check_gtfobins_sudoers(lines: &[String]) -> Option<SecurityFinding> {
         .filter(|line| {
             let upper = line.to_uppercase();
             if let Some(cmd_part) = upper.split("NOPASSWD:").nth(1) {
-                cmd_part.split(|c: char| c == ',' || c.is_whitespace()).any(|token| {
-                    let name = token.trim().rsplit('/').next().unwrap_or("");
-                    matches!(name, "TEE" | "CP" | "MV" | "DD" | "TAR" | "CHMOD" | "CHOWN")
-                })
+                cmd_part
+                    .split(|c: char| c == ',' || c.is_whitespace())
+                    .any(|token| {
+                        let name = token.trim().rsplit('/').next().unwrap_or("");
+                        matches!(name, "TEE" | "CP" | "MV" | "DD" | "TAR" | "CHMOD" | "CHOWN")
+                    })
             } else {
                 false
             }

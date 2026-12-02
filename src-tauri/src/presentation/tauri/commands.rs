@@ -1,4 +1,8 @@
 use crate::application::audit::AuditEvent;
+use crate::application::cloud_sync::{
+    CloudConfigInput, CloudConfigView, CloudPullOutcome, CloudPushOutcome, CloudStatus,
+    CloudTestResult,
+};
 use crate::application::cron::CronManager;
 use crate::application::database::{DatabaseManager, DbAuth};
 use crate::application::fail2ban::Fail2banManager;
@@ -636,6 +640,7 @@ pub async fn database_change_password(
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn database_test_login(
     profile_id: String,
@@ -1499,4 +1504,44 @@ pub async fn share_import(
 #[tauri::command]
 pub fn share_discard(state: State<'_, AppState>) -> AppResult<()> {
     state.sharing.discard()
+}
+
+#[tauri::command]
+pub fn cloud_get_config(state: State<'_, AppState>) -> AppResult<CloudConfigView> {
+    state.cloud.config_view()
+}
+
+#[tauri::command]
+pub fn cloud_set_config(
+    input: CloudConfigInput,
+    state: State<'_, AppState>,
+) -> AppResult<CloudConfigView> {
+    state.cloud.set_config(input)
+}
+
+#[tauri::command]
+pub async fn cloud_test(
+    base_url: Option<String>,
+    token: Option<String>,
+    state: State<'_, AppState>,
+) -> AppResult<CloudTestResult> {
+    state.cloud.test(base_url, token).await
+}
+
+#[tauri::command]
+pub async fn cloud_status(state: State<'_, AppState>) -> AppResult<CloudStatus> {
+    state.cloud.status().await
+}
+
+#[tauri::command]
+pub async fn cloud_push(
+    force: Option<bool>,
+    state: State<'_, AppState>,
+) -> AppResult<CloudPushOutcome> {
+    state.cloud.push(force.unwrap_or(false)).await
+}
+
+#[tauri::command]
+pub async fn cloud_pull(state: State<'_, AppState>) -> AppResult<CloudPullOutcome> {
+    state.cloud.pull().await
 }

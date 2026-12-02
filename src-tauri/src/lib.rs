@@ -31,11 +31,31 @@ pub fn run() {
             std::fs::create_dir_all(&data_dir)?;
 
             let secrets = Arc::new(SecretBox::load_or_create(&data_dir.join("master.key"))?);
+            let db_path = data_dir.join("nexshell.db");
+            match crate::application::cloud_sync::bootstrap(&data_dir, &db_path, &secrets) {
+                Ok(result) => {
+                    if result.imported_token || result.pulled {
+                        tracing::info!(
+                            target: "twoshell",
+                            "cloud bootstrap: token_imported={} snapshot_pulled={}",
+                            result.imported_token,
+                            result.pulled
+                        );
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        target: "twoshell::cloud",
+                        "cloud bootstrap failed, continuing locally: {}",
+                        error
+                    );
+                }
+            }
             let storage = Arc::new(Storage::open(
-                &data_dir.join("nexshell.db"),
+                &db_path,
                 Some(&data_dir.join("nexshell.json")),
             )?);
-            let state = AppState::new(storage, secrets);
+            let state = AppState::new(storage, secrets, &data_dir);
 
             tracing::info!(
                 target: "twoshell",
@@ -147,6 +167,12 @@ pub fn run() {
             presentation::tauri::commands::share_unlock,
             presentation::tauri::commands::share_import,
             presentation::tauri::commands::share_discard,
+            presentation::tauri::commands::cloud_get_config,
+            presentation::tauri::commands::cloud_set_config,
+            presentation::tauri::commands::cloud_test,
+            presentation::tauri::commands::cloud_status,
+            presentation::tauri::commands::cloud_push,
+            presentation::tauri::commands::cloud_pull,
         ])
         .run(tauri::generate_context!())
         .expect("error while running 2Shell");

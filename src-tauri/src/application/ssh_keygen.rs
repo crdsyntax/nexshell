@@ -60,7 +60,11 @@ fn find_ssh_keygen() -> PathBuf {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        for p in &["/usr/bin/ssh-keygen", "/usr/local/bin/ssh-keygen", "/bin/ssh-keygen"] {
+        for p in &[
+            "/usr/bin/ssh-keygen",
+            "/usr/local/bin/ssh-keygen",
+            "/bin/ssh-keygen",
+        ] {
             let path = PathBuf::from(p);
             if path.exists() {
                 return path;
@@ -88,7 +92,9 @@ pub fn save_key_pair_to_disk(
 ) -> AppResult<SaveKeyPairResult> {
     let clean_path = destination_path.trim();
     if clean_path.is_empty() {
-        return Err(AppError::Validation("Destination path cannot be empty".into()));
+        return Err(AppError::Validation(
+            "Destination path cannot be empty".into(),
+        ));
     }
 
     let expanded = expand_path(clean_path);
@@ -165,12 +171,16 @@ pub fn generate_ssh_key_pair(req: GenerateKeyRequest) -> AppResult<GeneratedKeyP
         .to_string();
 
     if comment.contains('\n') || comment.contains('\r') {
-        return Err(AppError::Validation("Comment cannot contain newlines".into()));
+        return Err(AppError::Validation(
+            "Comment cannot contain newlines".into(),
+        ));
     }
 
     let passphrase = req.passphrase.unwrap_or_default();
     if passphrase.contains('\n') || passphrase.contains('\r') {
-        return Err(AppError::Validation("Passphrase cannot contain newline characters".into()));
+        return Err(AppError::Validation(
+            "Passphrase cannot contain newline characters".into(),
+        ));
     }
 
     let temp_dir = tempfile::Builder::new()

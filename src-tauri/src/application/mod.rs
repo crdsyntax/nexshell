@@ -1,5 +1,6 @@
 pub mod alerts;
 pub mod audit;
+pub mod cloud_sync;
 pub mod cron;
 pub mod database;
 pub mod fail2ban;

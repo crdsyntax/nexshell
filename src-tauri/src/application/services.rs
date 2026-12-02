@@ -1130,12 +1130,8 @@ mod tests {
         assert!(failure.contains("NOPASSWD"));
         assert!(failure.contains("cardiorientecom"));
 
-        let sudo_fail = describe_action_failure(
-            "sudo: a password is required",
-            "ubuntu",
-            "restart",
-            "nginx",
-        );
+        let sudo_fail =
+            describe_action_failure("sudo: a password is required", "ubuntu", "restart", "nginx");
         assert!(sudo_fail.contains("requiere contraseña interactiva"));
         assert!(sudo_fail.contains("ubuntu"));
     }

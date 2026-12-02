@@ -1,4 +1,5 @@
 use crate::application::audit::AuditService;
+use crate::application::cloud_sync::CloudSyncService;
 use crate::application::metrics::MetricsService;
 use crate::application::pool::PoolManager;
 use crate::application::profiles::ProfileService;
@@ -7,6 +8,7 @@ use crate::application::terminal::TerminalManager;
 use crate::infrastructure::crypto::SecretBox;
 use crate::infrastructure::storage::Storage;
 use crate::ssh::KnownHostsStore;
+use std::path::Path;
 use std::sync::Arc;
 
 pub struct AppState {
@@ -18,12 +20,13 @@ pub struct AppState {
     pub terminals: Arc<TerminalManager>,
     pub alerts: Arc<crate::application::alerts::AlertsService>,
     pub metrics: Arc<MetricsService>,
+    pub cloud: Arc<CloudSyncService>,
 }
 
 impl AppState {
-    pub fn new(storage: Arc<Storage>, secrets: Arc<SecretBox>) -> Self {
+    pub fn new(storage: Arc<Storage>, secrets: Arc<SecretBox>, data_dir: &Path) -> Self {
         let audit = Arc::new(AuditService::new(storage.clone()));
-        let profiles = Arc::new(ProfileService::new(storage.clone(), secrets));
+        let profiles = Arc::new(ProfileService::new(storage.clone(), secrets.clone()));
         let sharing = Arc::new(SharingService::new(
             profiles.clone(),
             storage.clone(),
@@ -35,6 +38,7 @@ impl AppState {
             known_hosts.clone(),
             audit.clone(),
         ));
+        let cloud = CloudSyncService::new(data_dir, storage.clone(), secrets);
 
         Self {
             storage,
@@ -45,6 +49,7 @@ impl AppState {
             terminals: Arc::new(TerminalManager::new(audit)),
             alerts: Arc::new(crate::application::alerts::AlertsService::new()),
             metrics: Arc::new(MetricsService::new()),
+            cloud,
         }
     }
 }
