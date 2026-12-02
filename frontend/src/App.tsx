@@ -221,7 +221,12 @@ export default function App() {
                 aria-hidden={tab.id !== activeTabId}
               >
                 {tab.kind === 'terminal' && <TerminalView tab={tab} />}
-                {tab.kind === 'monitor' && <MetricsPanel profileId={tab.profileId} />}
+                {tab.kind === 'monitor' && (
+                  <MetricsPanel
+                    profileId={tab.profileId}
+                    active={tab.id === activeTabId}
+                  />
+                )}
                 {tab.kind === 'services' && <ServicesPanel profileId={tab.profileId} />}
                 {tab.kind === 'audit' && <AuditPanel />}
                 {tab.kind === 'database' && <DatabasePanel profileId={tab.profileId} />}

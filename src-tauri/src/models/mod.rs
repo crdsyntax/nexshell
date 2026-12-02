@@ -1085,6 +1085,8 @@ pub struct CpuCore {
 #[serde(rename_all = "camelCase")]
 pub struct ProcessInfo {
     pub pid: u32,
+    pub ppid: u32,
+    pub etimes: u64,
     pub user: String,
     pub cpu: f32,
     pub mem: f32,

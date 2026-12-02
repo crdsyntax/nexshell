@@ -50,14 +50,8 @@ fn validate_pid(pid: u32) -> AppResult<()> {
 }
 
 const NODE_SCRIPT: &str = r####"export LC_ALL=C 2>/dev/null
-ps -eo pid=,user=,pcpu=,pmem=,rss=,etimes=,comm=,args= --no-headers 2>/dev/null | awk '
-{
-  comm=$7
-  if (comm !~ /^(node|nodejs|next-server|pm2|npm|npx|yarn|pnpm|bun)$/) next
-  args=""
-  for (i=8;i<=NF;i++) args = args (i>8 ? " " : "") $i
-  printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", $1, $2, $3, $4, $5, $6, args
-}' | head -n 60
+pids=$(ps -eo pid=,comm= --no-headers 2>/dev/null | awk '$2 ~ /^(node|nodejs|next-server|pm2|npm|npx|yarn|pnpm|bun)$/ { print $1 }' | head -n 60 | tr '\n' ',')
+[ -n "$pids" ] && ps -o pid=,user=,pcpu=,pmem=,rss=,etimes=,comm=,args= -p "${pids%,}" 2>/dev/null
 exit 0
 "####;
 

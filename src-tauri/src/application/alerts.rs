@@ -1,3 +1,4 @@
+use crate::application::metrics::MetricsService;
 use crate::application::pool::PoolManager;
 use crate::error::AppResult;
 use crate::models::{AlertEvent, ConnectionProfile};
@@ -10,7 +11,7 @@ use tauri_plugin_notification::NotificationExt;
 use tokio::sync::RwLock;
 use tokio::task::JoinHandle;
 
-const DEFAULT_INTERVAL_SECS: u64 = 60;
+const DEFAULT_INTERVAL_SECS: u64 = 120;
 
 #[derive(Default)]
 pub struct AlertsService {
@@ -31,6 +32,7 @@ impl AlertsService {
         self: &Arc<Self>,
         profile: &ConnectionProfile,
         pools: &PoolManager,
+        metrics: &Arc<MetricsService>,
         app: AppHandle,
         interval_secs: Option<u64>,
     ) -> AppResult<()> {
@@ -45,6 +47,8 @@ impl AlertsService {
         let stop_flag = stop.clone();
         let profile_id = profile.id.clone();
         let profile_name = profile.name.clone();
+        let metrics = metrics.clone();
+        let watcher_id = profile_id.clone();
 
         let handle = tokio::spawn(async move {
             let mut seen_sessions: HashSet<String> = HashSet::new();
@@ -55,7 +59,9 @@ impl AlertsService {
                     seen_sessions.insert(key);
                 }
             }
-            if let Ok(list) = autostart_processes(&pool, interval.as_secs() * 2).await {
+            if let Ok(list) =
+                autostart_processes(&pool, &metrics, &watcher_id, interval.as_secs() * 2).await
+            {
                 for (key, _) in list {
                     seen_procs.insert(key);
                 }
@@ -75,7 +81,9 @@ impl AlertsService {
                     }
                 }
 
-                if let Ok(list) = autostart_processes(&pool, interval.as_secs() * 2).await {
+                if let Ok(list) =
+                    autostart_processes(&pool, &metrics, &watcher_id, interval.as_secs() * 2).await
+                {
                     for (key, label) in list {
                         if seen_procs.insert(key) {
                             notify(
@@ -169,11 +177,30 @@ async fn ssh_sessions(
 
 async fn autostart_processes(
     pool: &Arc<crate::application::pool::ConnectionPool>,
+    metrics: &Arc<MetricsService>,
+    profile_id: &str,
     window_secs: u64,
 ) -> AppResult<Vec<(String, String)>> {
     let window = window_secs.max(60);
+
+    // Reuse the monitor sample when it is running: no second /proc scan.
+    if let Some(snapshot) = metrics.snapshot(profile_id).await {
+        let procs = snapshot
+            .processes
+            .iter()
+            .filter(|process| process.ppid == 1 && process.etimes <= window)
+            .map(|process| {
+                (
+                    process.pid.to_string(),
+                    format!("{} (pid {})", process.command, process.pid),
+                )
+            })
+            .collect();
+        return Ok(procs);
+    }
+
     let script = format!(
-        "LC_ALL=C ps -eo pid=,ppid=,etimes=,comm=,args= --no-headers 2>/dev/null | awk -v w={window} '$2 == 1 && $3 <= w'"
+        "LC_ALL=C ps -eo pid=,ppid=,etimes=,comm= --no-headers 2>/dev/null | awk -v w={window} '$2 == 1 && $3 <= w'"
     );
     let output = pool
         .acquire()
@@ -191,37 +218,7 @@ async fn autostart_processes(
         if comm.starts_with('[') || comm.contains("kthread") {
             continue;
         }
-        let args = parts.collect::<Vec<_>>().join(" ");
-        let label = if args.is_empty() {
-            format!("{comm} (pid {pid})")
-        } else {
-            format!("{comm} (pid {pid}) · {}", truncate(&args, 120))
-        };
-        procs.push((pid.to_string(), label));
+        procs.push((pid.to_string(), format!("{comm} (pid {pid})")));
     }
     Ok(procs)
-}
-
-fn truncate(value: &str, max: usize) -> String {
-    if value.len() <= max {
-        return value.to_string();
-    }
-    let mut end = max;
-    while !value.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}…", &value[..end])
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn truncates_long_commands() {
-        let value = "a".repeat(200);
-        let cut = truncate(&value, 20);
-        assert!(cut.ends_with('…'));
-        assert!(cut.len() <= 24);
-    }
 }

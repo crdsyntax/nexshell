@@ -3,7 +3,7 @@ use crate::error::{AppError, AppResult};
 use crate::models::{CpuCore, MetricsSnapshot, ProcessInfo};
 use chrono::Utc;
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -11,32 +11,79 @@ use tauri::{AppHandle, Emitter};
 use tokio::sync::RwLock;
 use tokio::task::JoinHandle;
 
-const METRICS_SCRIPT: &str = r#"export LC_ALL=C 2>/dev/null
-echo __HOST__
-hostname 2>/dev/null
-echo __KERNEL__
-uname -r 2>/dev/null
-echo __UPTIME__
-cat /proc/uptime 2>/dev/null
-echo __LOAD__
-cat /proc/loadavg 2>/dev/null
-echo __STAT__
-grep -E '^cpu[0-9]* ' /proc/stat 2>/dev/null
-echo __MEM__
-cat /proc/meminfo 2>/dev/null
-echo __NET__
-cat /proc/net/dev 2>/dev/null
-echo __DISK__
-df -Pk / 2>/dev/null | tail -n 1
-echo __PROCS__
-ps -eo pid=,user=,pcpu=,pmem=,rss=,args= --sort=-pcpu 2>/dev/null | head -n 35
-exit 0
+const METRICS_SCRIPT_BASE: &str = r#"export LC_ALL=C 2>/dev/null
+awk '
+FNR == 1 {
+  if (FILENAME ~ /\/hostname$/) print "__HOST__"
+  else if (FILENAME ~ /\/osrelease$/) print "__KERNEL__"
+  else if (FILENAME ~ /\/uptime$/) print "__UPTIME__"
+  else if (FILENAME ~ /\/loadavg$/) print "__LOAD__"
+  else if (FILENAME ~ /\/stat$/) print "__STAT__"
+  else if (FILENAME ~ /\/meminfo$/) print "__MEM__"
+  else if (FILENAME ~ /\/net\/dev$/) print "__NET__"
+}
+FILENAME ~ /\/stat$/ && $1 !~ /^cpu/ { next }
+{ print }
+' /proc/sys/kernel/hostname /proc/sys/kernel/osrelease /proc/uptime /proc/loadavg /proc/stat /proc/meminfo /proc/net/dev
 "#;
+
+const METRICS_SCRIPT_DISK: &str = r#"echo __DISK__
+df -Pk / 2>/dev/null | tail -n 1
+"#;
+
+// Process collection reads /proc directly: no ps, no NSS per PID, no remote sort.
+// comm lives between the first '(' and the last ')' and may contain spaces.
+const METRICS_SCRIPT_PROCS: &str = r#"echo __PROCS__
+awk '
+{
+  l = index($0, "(")
+  r = 0
+  for (i = length($0); i > 0; i--) if (substr($0, i, 1) == ")") { r = i; break }
+  if (l == 0 || r == 0) next
+  pid = substr($0, 1, l - 1) + 0
+  comm = substr($0, l + 1, r - l - 1)
+  n = split(substr($0, r + 2), f, " ")
+  if (n < 22) next
+  printf "%d\t%d\t%d\t%d\t%d\t%d\t%s\n", pid, f[20], f[2], f[12], f[13], f[22], comm
+}' /proc/[0-9]*/stat 2>/dev/null
+"#;
+
+const PROCESS_SAMPLE_EVERY: u64 = 2;
+const DISK_SAMPLE_EVERY: u64 = 10;
+const MAX_PROCESSES: usize = 35;
+
+fn metrics_script(include_procs: bool, include_disk: bool) -> String {
+    let mut script = String::from(METRICS_SCRIPT_BASE);
+    if include_disk {
+        script.push_str(METRICS_SCRIPT_DISK);
+    }
+    if include_procs {
+        script.push_str(METRICS_SCRIPT_PROCS);
+    }
+    script.push_str("exit 0\n");
+    script
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 struct CpuRaw {
     total: u64,
     idle: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ProcSample {
+    starttime: u64,
+    ticks: u64,
+}
+
+#[derive(Debug, Clone)]
+struct ProcTick {
+    pid: u32,
+    starttime: u64,
+    ppid: u32,
+    rss_pages: u64,
+    comm: String,
+    cpu: f32,
 }
 
 #[derive(Default)]
@@ -46,17 +93,28 @@ struct PreviousSample {
     net_rx: Option<u64>,
     net_tx: Option<u64>,
     at: Option<Instant>,
+    procs: HashMap<u32, ProcSample>,
+    last_procs: Vec<ProcessInfo>,
+    passwd: HashMap<u32, String>,
+    pagesize: Option<u64>,
+    hz: Option<u64>,
+    disk_total_kb: Option<u64>,
+    disk_used_kb: Option<u64>,
+    tick: u64,
 }
 
 struct Watcher {
     stop: Arc<AtomicBool>,
     handle: JoinHandle<()>,
     last: Arc<Mutex<Option<MetricsSnapshot>>>,
+    profiles: Arc<Mutex<HashSet<String>>>,
+    interval: Duration,
 }
 
 #[derive(Default)]
 pub struct MetricsService {
     watchers: RwLock<HashMap<String, Watcher>>,
+    routes: RwLock<HashMap<String, String>>,
 }
 
 #[derive(Clone, Serialize)]
@@ -81,25 +139,68 @@ impl MetricsService {
     pub async fn start(
         self: &Arc<Self>,
         profile_id: &str,
+        host_key: &str,
         pool: Arc<ConnectionPool>,
         app: AppHandle,
         interval_ms: u64,
     ) -> AppResult<()> {
-        {
+        let interval = Duration::from_millis(interval_ms.clamp(1_000, 30_000));
+
+        let previous_key = self
+            .routes
+            .write()
+            .await
+            .insert(profile_id.to_string(), host_key.to_string());
+
+        // A profile re-pointed to another host must leave its previous watcher.
+        if let Some(previous_key) = previous_key.filter(|key| key != host_key) {
             let mut watchers = self.watchers.write().await;
-            if let Some(existing) = watchers.get(profile_id) {
-                if !existing.handle.is_finished() {
-                    return Ok(());
+            let empty = watchers
+                .get(&previous_key)
+                .and_then(|watcher| {
+                    watcher.profiles.lock().ok().map(|mut profiles| {
+                        profiles.remove(profile_id);
+                        profiles.is_empty()
+                    })
+                })
+                .unwrap_or(false);
+            if empty {
+                if let Some(watcher) = watchers.remove(&previous_key) {
+                    watcher.stop.store(true, Ordering::SeqCst);
+                    watcher.handle.abort();
                 }
-                watchers.remove(profile_id);
             }
         }
 
-        let interval = Duration::from_millis(interval_ms.clamp(1_000, 30_000));
+        let mut watchers = self.watchers.write().await;
+
+        if let Some(existing) = watchers.get(host_key) {
+            if !existing.handle.is_finished() && existing.interval == interval {
+                if let Ok(mut profiles) = existing.profiles.lock() {
+                    profiles.insert(profile_id.to_string());
+                }
+                return Ok(());
+            }
+        }
+
+        let carried = watchers
+            .get(host_key)
+            .and_then(|watcher| watcher.profiles.lock().ok().map(|p| p.clone()))
+            .unwrap_or_default();
+
+        if let Some(previous) = watchers.remove(host_key) {
+            previous.stop.store(true, Ordering::SeqCst);
+            previous.handle.abort();
+        }
+
+        let mut profiles = carried;
+        profiles.insert(profile_id.to_string());
+        let profiles = Arc::new(Mutex::new(profiles));
+        let profiles_for_loop = profiles.clone();
+
         let stop = Arc::new(AtomicBool::new(false));
-        let last = Arc::new(Mutex::new(None::<MetricsSnapshot>));
-        let profile_id_owned = profile_id.to_string();
         let stop_flag = stop.clone();
+        let last = Arc::new(Mutex::new(None::<MetricsSnapshot>));
         let last_slot = last.clone();
 
         let handle = tokio::spawn(async move {
@@ -111,22 +212,34 @@ impl MetricsService {
                         if let Ok(mut slot) = last_slot.lock() {
                             *slot = Some(snapshot.clone());
                         }
-                        let _ = app.emit(
-                            "metrics:update",
-                            MetricsEvent {
-                                profile_id: profile_id_owned.clone(),
-                                snapshot,
-                            },
-                        );
+                        let targets: Vec<String> = profiles_for_loop
+                            .lock()
+                            .map(|profiles| profiles.iter().cloned().collect())
+                            .unwrap_or_default();
+                        for target in targets {
+                            let _ = app.emit(
+                                "metrics:update",
+                                MetricsEvent {
+                                    profile_id: target,
+                                    snapshot: snapshot.clone(),
+                                },
+                            );
+                        }
                     }
                     Err(error) => {
-                        let _ = app.emit(
-                            "metrics:error",
-                            MetricsErrorEvent {
-                                profile_id: profile_id_owned.clone(),
-                                error: error.to_string(),
-                            },
-                        );
+                        let targets: Vec<String> = profiles_for_loop
+                            .lock()
+                            .map(|profiles| profiles.iter().cloned().collect())
+                            .unwrap_or_default();
+                        for target in targets {
+                            let _ = app.emit(
+                                "metrics:error",
+                                MetricsErrorEvent {
+                                    profile_id: target,
+                                    error: error.to_string(),
+                                },
+                            );
+                        }
                     }
                 }
 
@@ -142,26 +255,50 @@ impl MetricsService {
             }
         });
 
-        self.watchers
-            .write()
-            .await
-            .insert(profile_id.to_string(), Watcher { stop, handle, last });
+        watchers.insert(
+            host_key.to_string(),
+            Watcher {
+                stop,
+                handle,
+                last,
+                profiles,
+                interval,
+            },
+        );
         Ok(())
     }
 
     pub async fn stop(&self, profile_id: &str) {
-        let watcher = self.watchers.write().await.remove(profile_id);
-        if let Some(watcher) = watcher {
-            watcher.stop.store(true, Ordering::SeqCst);
-            watcher.handle.abort();
+        let host_key = self.routes.write().await.remove(profile_id);
+        let Some(host_key) = host_key else {
+            return;
+        };
+
+        let mut watchers = self.watchers.write().await;
+        let empty = watchers
+            .get(&host_key)
+            .and_then(|watcher| {
+                watcher.profiles.lock().ok().map(|mut profiles| {
+                    profiles.remove(profile_id);
+                    profiles.is_empty()
+                })
+            })
+            .unwrap_or(false);
+
+        if empty {
+            if let Some(watcher) = watchers.remove(&host_key) {
+                watcher.stop.store(true, Ordering::SeqCst);
+                watcher.handle.abort();
+            }
         }
     }
 
     pub async fn snapshot(&self, profile_id: &str) -> Option<MetricsSnapshot> {
+        let host_key = self.routes.read().await.get(profile_id).cloned()?;
         self.watchers
             .read()
             .await
-            .get(profile_id)
+            .get(&host_key)
             .and_then(|watcher| watcher.last.lock().ok().and_then(|slot| slot.clone()))
     }
 }
@@ -171,9 +308,12 @@ async fn collect(
     previous: &mut PreviousSample,
 ) -> AppResult<MetricsSnapshot> {
     let lease = pool.acquire().await?;
+    let include_procs = previous.tick % PROCESS_SAMPLE_EVERY == 0;
+    let include_disk = previous.tick % DISK_SAMPLE_EVERY == 0;
+    let script = metrics_script(include_procs, include_disk);
     let output = lease
         .connection()
-        .exec(METRICS_SCRIPT, Duration::from_secs(10))
+        .exec(&script, Duration::from_secs(10))
         .await?;
 
     if output.stdout.trim().is_empty() {
@@ -185,7 +325,61 @@ async fn collect(
     }
 
     let elapsed = previous.at.map(|at| at.elapsed()).unwrap_or(Duration::ZERO);
-    let snapshot = parse_metrics(&output.stdout, previous, elapsed)?;
+    let (mut snapshot, pending) = parse_metrics(&output.stdout, previous, elapsed, include_procs)?;
+
+    if include_procs && !pending.is_empty() {
+        let pids: Vec<u32> = pending.iter().map(|tick| tick.pid).collect();
+        let include_static =
+            previous.pagesize.is_none() || previous.passwd.is_empty() || previous.hz.is_none();
+        let (users, pagesize, hz) = match lease
+            .connection()
+            .exec(
+                &resolve_script(&pids, include_static),
+                Duration::from_secs(10),
+            )
+            .await
+        {
+            Ok(resolved) => {
+                let sections = collect_sections(&resolved.stdout);
+                let passwd_lines = section(&sections, "PASSWD");
+                if !passwd_lines.is_empty() {
+                    previous.passwd = parse_passwd(passwd_lines);
+                }
+                let (pagesize, hz) = if include_static {
+                    let pagesize = first(&sections, "PAGESIZE").parse::<u64>().unwrap_or(4096);
+                    let hz = first(&sections, "HZ").parse::<u64>().unwrap_or(100);
+                    previous.pagesize = Some(pagesize);
+                    previous.hz = Some(hz);
+                    (pagesize, hz)
+                } else {
+                    (
+                        previous.pagesize.unwrap_or(4096),
+                        previous.hz.unwrap_or(100),
+                    )
+                };
+                let users = parse_uids(section(&sections, "UIDS"), &previous.passwd);
+                (users, pagesize, hz)
+            }
+            // User and page size are cosmetic: keep the sample with uid fallback.
+            Err(_) => (
+                HashMap::new(),
+                previous.pagesize.unwrap_or(4096),
+                previous.hz.unwrap_or(100),
+            ),
+        };
+        let processes = build_processes(
+            &pending,
+            &users,
+            pagesize,
+            snapshot.mem_total_kb,
+            snapshot.uptime_secs,
+            hz,
+        );
+        previous.last_procs = processes.clone();
+        snapshot.processes = processes;
+    }
+
+    previous.tick = previous.tick.wrapping_add(1);
     previous.at = Some(Instant::now());
     Ok(snapshot)
 }
@@ -279,31 +473,160 @@ fn parse_net(lines: &[String]) -> (u64, u64) {
     (rx, tx)
 }
 
-fn parse_processes(lines: &[String]) -> Vec<ProcessInfo> {
-    lines
+fn parse_passwd(lines: &[String]) -> HashMap<u32, String> {
+    let mut users = HashMap::new();
+    for line in lines {
+        let mut parts = line.split(':');
+        let Some(name) = parts.next() else { continue };
+        if name.is_empty() {
+            continue;
+        }
+        let _password = parts.next();
+        let Some(uid) = parts.next().and_then(|value| value.parse::<u32>().ok()) else {
+            continue;
+        };
+        users.entry(uid).or_insert_with(|| name.to_string());
+    }
+    users
+}
+
+fn stat_processes(
+    lines: &[String],
+    previous: &mut PreviousSample,
+    total_delta: u64,
+    cores: usize,
+) -> Vec<ProcTick> {
+    let mut next: HashMap<u32, ProcSample> = HashMap::with_capacity(previous.procs.len());
+    let mut ticks_out = Vec::new();
+
+    for line in lines {
+        let fields: Vec<&str> = line.split('\t').collect();
+        if fields.len() < 7 {
+            continue;
+        }
+        let (Ok(pid), Ok(starttime), Ok(ppid), Ok(utime), Ok(stime)) = (
+            fields[0].parse::<u32>(),
+            fields[1].parse::<u64>(),
+            fields[2].parse::<u32>(),
+            fields[3].parse::<u64>(),
+            fields[4].parse::<u64>(),
+        ) else {
+            continue;
+        };
+        let rss_pages = fields[5].parse::<u64>().unwrap_or(0);
+        let comm = fields[6..].join("\t");
+
+        let ticks = utime.saturating_add(stime);
+        let delta = previous
+            .procs
+            .get(&pid)
+            .filter(|sample| sample.starttime == starttime)
+            .map(|sample| ticks.saturating_sub(sample.ticks))
+            .unwrap_or(0);
+
+        let cpu = if total_delta > 0 && cores > 0 {
+            (delta as f64 * cores as f64 / total_delta as f64 * 100.0) as f32
+        } else {
+            0.0
+        };
+
+        next.insert(pid, ProcSample { starttime, ticks });
+        ticks_out.push(ProcTick {
+            pid,
+            starttime,
+            ppid,
+            rss_pages,
+            comm,
+            cpu,
+        });
+    }
+
+    previous.procs = next;
+    ticks_out.sort_by(|a, b| {
+        b.cpu
+            .partial_cmp(&a.cpu)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    ticks_out.truncate(MAX_PROCESSES);
+    ticks_out
+}
+
+fn parse_uids(lines: &[String], passwd: &HashMap<u32, String>) -> HashMap<u32, String> {
+    let mut users = HashMap::new();
+    for line in lines {
+        let mut parts = line.split_whitespace();
+        let (Some(pid), Some(uid)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let (Ok(pid), Ok(uid)) = (pid.parse::<u32>(), uid.parse::<u32>()) else {
+            continue;
+        };
+        let user = passwd.get(&uid).cloned().unwrap_or_else(|| uid.to_string());
+        users.insert(pid, user);
+    }
+    users
+}
+
+fn build_processes(
+    ticks: &[ProcTick],
+    users: &HashMap<u32, String>,
+    pagesize: u64,
+    mem_total_kb: u64,
+    uptime_secs: u64,
+    hz: u64,
+) -> Vec<ProcessInfo> {
+    ticks
         .iter()
-        .filter_map(|line| {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() < 6 {
-                return None;
+        .map(|tick| {
+            let rss_kb = tick.rss_pages.saturating_mul(pagesize) / 1024;
+            let mem = (rss_kb as f64 * 100.0 / mem_total_kb.max(1) as f64) as f32;
+            let etimes = uptime_secs.saturating_sub(tick.starttime / hz.max(1));
+            ProcessInfo {
+                pid: tick.pid,
+                ppid: tick.ppid,
+                etimes,
+                user: users
+                    .get(&tick.pid)
+                    .cloned()
+                    .unwrap_or_else(|| "-".to_string()),
+                cpu: tick.cpu,
+                mem,
+                rss_kb,
+                command: tick.comm.clone(),
             }
-            Some(ProcessInfo {
-                pid: parts[0].parse().ok()?,
-                user: parts[1].to_string(),
-                cpu: parts[2].parse().unwrap_or(0.0),
-                mem: parts[3].parse().unwrap_or(0.0),
-                rss_kb: parts[4].parse().unwrap_or(0),
-                command: parts[5..].join(" "),
-            })
         })
         .collect()
+}
+
+fn resolve_script(pids: &[u32], include_static: bool) -> String {
+    let mut script = String::from("export LC_ALL=C 2>/dev/null\n");
+    if include_static {
+        script.push_str(
+            "echo __PAGESIZE__\n\
+             getconf PAGESIZE 2>/dev/null || echo 4096\n\
+             echo __HZ__\n\
+             getconf CLK_TCK 2>/dev/null || echo 100\n\
+             echo __PASSWD__\n\
+             cat /etc/passwd 2>/dev/null\n",
+        );
+    }
+    script.push_str(
+        "echo __UIDS__\n\
+         awk 'FNR == 1 { split(FILENAME, a, \"/\"); pid = a[3] } /^Uid:/ { print pid, $2 }'",
+    );
+    for pid in pids {
+        script.push_str(&format!(" /proc/{pid}/status"));
+    }
+    script.push_str("\nexit 0\n");
+    script
 }
 
 fn parse_metrics(
     output: &str,
     previous: &mut PreviousSample,
     elapsed: Duration,
-) -> AppResult<MetricsSnapshot> {
+    include_procs: bool,
+) -> AppResult<(MetricsSnapshot, Vec<ProcTick>)> {
     let sections = collect_sections(output);
     let stat_lines = section(&sections, "STAT");
     let mut cores = Vec::new();
@@ -329,6 +652,10 @@ fn parse_metrics(
     let cpu_total = total_now
         .map(|raw| usage_percent(previous.total, raw))
         .unwrap_or(0.0);
+    let total_delta = match (previous.total, total_now) {
+        (Some(prev), Some(now)) => now.total.saturating_sub(prev.total),
+        _ => 0,
+    };
     if let Some(raw) = total_now {
         previous.total = Some(raw);
     }
@@ -364,9 +691,39 @@ fn parse_metrics(
     previous.net_tx = Some(net_tx_total);
 
     let disk_line = first(&sections, "DISK");
-    let disk_fields: Vec<&str> = disk_line.split_whitespace().collect();
-    let disk_total_kb = disk_fields.get(1).and_then(|v| v.parse().ok()).unwrap_or(0);
-    let disk_used_kb = disk_fields.get(2).and_then(|v| v.parse().ok()).unwrap_or(0);
+    let (disk_total_kb, disk_used_kb) = if disk_line.trim().is_empty() {
+        (
+            previous.disk_total_kb.unwrap_or(0),
+            previous.disk_used_kb.unwrap_or(0),
+        )
+    } else {
+        let disk_fields: Vec<&str> = disk_line.split_whitespace().collect();
+        let total = disk_fields
+            .get(1)
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0);
+        let used = disk_fields
+            .get(2)
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0);
+        previous.disk_total_kb = Some(total);
+        previous.disk_used_kb = Some(used);
+        (total, used)
+    };
+
+    let (processes, pending) = if include_procs {
+        (
+            Vec::new(),
+            stat_processes(
+                section(&sections, "PROCS"),
+                previous,
+                total_delta,
+                cores.len(),
+            ),
+        )
+    } else {
+        (previous.last_procs.clone(), Vec::new())
+    };
 
     let snapshot = MetricsSnapshot {
         timestamp: Utc::now().timestamp(),
@@ -387,10 +744,10 @@ fn parse_metrics(
         net_tx_bps,
         disk_total_kb,
         disk_used_kb,
-        processes: parse_processes(section(&sections, "PROCS")),
+        processes,
     };
 
-    Ok(snapshot)
+    Ok((snapshot, pending))
 }
 
 fn round1(value: f32) -> f32 {
@@ -426,8 +783,8 @@ Inter-|   Receive                                                |  Transmit
 __DISK__
 /dev/sda1 100000 40000 60000 40% /
 __PROCS__
-  101 root 12.5 1.5 20480 /usr/bin/nginx -g daemon
-  202 deploy 3.0 0.5 4096 sshd: deploy
+101	1000	1	50	10	2048	nginx -g (daemon)
+202	900	1	10	5	512	sshd: deploy
 __HEAD__"#;
 
     const SECOND: &str = r#"__HOST__
@@ -453,13 +810,17 @@ __NET__
 __DISK__
 /dev/sda1 100000 41000 59000 41% /
 __PROCS__
-  101 root 25.0 1.5 20480 /usr/bin/nginx -g daemon
+101	1000	1	60	30	2048	nginx -g (daemon)
 __HEAD__"#;
+
+    fn users() -> HashMap<u32, String> {
+        HashMap::from([(101, "root".to_string()), (202, "deploy".to_string())])
+    }
 
     #[test]
     fn first_sample_has_no_rate() {
         let mut prev = PreviousSample::default();
-        let snap = parse_metrics(FIRST, &mut prev, Duration::ZERO).unwrap();
+        let (snap, pending) = parse_metrics(FIRST, &mut prev, Duration::ZERO, true).unwrap();
         assert_eq!(snap.hostname, "web-01");
         assert_eq!(snap.cpu_total, 0.0);
         assert_eq!(snap.cores.len(), 2);
@@ -467,15 +828,18 @@ __HEAD__"#;
         assert_eq!(snap.swap_used_kb, 500_000);
         assert_eq!(snap.net_rx_bps, 0.0);
         assert_eq!(snap.disk_total_kb, 100_000);
-        assert_eq!(snap.processes.len(), 2);
-        assert_eq!(snap.processes[0].command, "/usr/bin/nginx -g daemon");
+        assert!(snap.processes.is_empty());
+        assert_eq!(pending.len(), 2);
+        assert_eq!(pending[0].comm, "nginx -g (daemon)");
+        assert_eq!(pending[0].cpu, 0.0);
     }
 
     #[test]
     fn second_sample_computes_cpu_and_network_rates() {
         let mut prev = PreviousSample::default();
-        parse_metrics(FIRST, &mut prev, Duration::ZERO).unwrap();
-        let snap = parse_metrics(SECOND, &mut prev, Duration::from_secs(2)).unwrap();
+        parse_metrics(FIRST, &mut prev, Duration::ZERO, true).unwrap();
+        let (snap, pending) =
+            parse_metrics(SECOND, &mut prev, Duration::from_secs(2), true).unwrap();
 
         assert_eq!(snap.cpu_total, 33.3);
         assert_eq!(snap.net_rx_bps, 1000.0);
@@ -483,19 +847,68 @@ __HEAD__"#;
         assert_eq!(snap.mem_used_kb, 9_000_000);
         assert_eq!(snap.swap_used_kb, 600_000);
         assert_eq!(snap.disk_used_kb, 41_000);
-        assert_eq!(snap.processes[0].cpu, 25.0);
+        assert_eq!(pending[0].cpu, 10.0);
+
+        let procs = build_processes(
+            &pending,
+            &users(),
+            4096,
+            snap.mem_total_kb,
+            snap.uptime_secs,
+            100,
+        );
+        assert_eq!(procs[0].user, "root");
+        assert_eq!(procs[0].ppid, 1);
+        assert_eq!(procs[0].etimes, 3592);
+        assert_eq!(procs[0].rss_kb, 8192);
+        assert!((procs[0].mem - 0.0512).abs() < 0.001);
+    }
+
+    #[test]
+    fn pid_reuse_resets_the_delta() {
+        let mut prev = PreviousSample::default();
+        parse_metrics(FIRST, &mut prev, Duration::ZERO, true).unwrap();
+        let reused = r#"__STAT__
+cpu  200 0 200 1200 0 0 0 0 0 0
+cpu0 100 0 100 600 0 0 0 0 0 0
+cpu1 100 0 100 600 0 0 0 0 0 0
+__PROCS__
+101	2000	1	90	30	2048	nginx -g (daemon)
+__HEAD__"#;
+        let (_, pending) = parse_metrics(reused, &mut prev, Duration::from_secs(2), true).unwrap();
+        assert_eq!(pending[0].cpu, 0.0);
+    }
+
+    #[test]
+    fn skipped_process_tick_reuses_the_cache() {
+        let mut prev = PreviousSample::default();
+        let (_, pending) = parse_metrics(FIRST, &mut prev, Duration::ZERO, true).unwrap();
+        prev.last_procs = build_processes(&pending, &users(), 4096, 16_000_000, 3600, 100);
+        let without_procs = r#"__STAT__
+cpu  200 0 200 1200 0 0 0 0 0 0
+cpu0 100 0 100 600 0 0 0 0 0 0
+cpu1 100 0 100 600 0 0 0 0 0 0
+__HEAD__"#;
+        let (snap, fresh) =
+            parse_metrics(without_procs, &mut prev, Duration::from_secs(2), false).unwrap();
+        assert!(fresh.is_empty());
+        assert_eq!(snap.processes.len(), 2);
+        assert_eq!(snap.processes[0].command, "nginx -g (daemon)");
+        assert_eq!(snap.cpu_total, 33.3);
+        assert_eq!(snap.disk_total_kb, 100_000);
+        assert_eq!(snap.disk_used_kb, 40_000);
     }
 
     #[test]
     fn busy_cpu_is_computed_from_deltas() {
         let mut prev = PreviousSample::default();
-        parse_metrics(FIRST, &mut prev, Duration::ZERO).unwrap();
+        parse_metrics(FIRST, &mut prev, Duration::ZERO, true).unwrap();
         let busy = r#"__STAT__
 cpu  300 0 300 800 0 0 0 0 0 0
 cpu0 150 0 150 400 0 0 0 0 0 0
 cpu1 150 0 150 400 0 0 0 0 0 0
 __HEAD__"#;
-        let snap = parse_metrics(busy, &mut prev, Duration::from_secs(1)).unwrap();
+        let (snap, _) = parse_metrics(busy, &mut prev, Duration::from_secs(1), false).unwrap();
         assert_eq!(snap.cpu_total, 100.0);
     }
 

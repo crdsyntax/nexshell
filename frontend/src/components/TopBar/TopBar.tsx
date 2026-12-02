@@ -66,7 +66,7 @@ export function TopBar({ profile, onEdit }: TopBarProps) {
         await alertsService.stop(profile.id)
         setAlerts(profile.id, false)
       } else {
-        await alertsService.start(profile.id, 60)
+        await alertsService.start(profile.id, 120)
         setAlerts(profile.id, true)
       }
     } catch (error) {

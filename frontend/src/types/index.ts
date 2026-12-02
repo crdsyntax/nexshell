@@ -142,6 +142,8 @@ export interface CpuCore {
 
 export interface ProcessInfo {
   pid: number
+  ppid: number
+  etimes: number
   user: string
   cpu: number
   mem: number

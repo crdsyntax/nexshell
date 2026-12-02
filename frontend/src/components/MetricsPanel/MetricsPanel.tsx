@@ -49,6 +49,28 @@ const EMPTY_AUDIT_LOG: ProcessAuditEntry[] = []
 
 interface MetricsPanelProps {
   profileId: string
+  active?: boolean
+}
+
+const DEFAULT_INTERVAL_MS = 5_000
+const INTERVAL_OPTIONS = [1_000, 2_000, 5_000, 10_000]
+const intervalStorageKey = (profileId: string) => `twoshell.metrics.interval.${profileId}`
+
+function loadInterval(profileId: string): number {
+  try {
+    const value = Number(window.localStorage.getItem(intervalStorageKey(profileId)))
+    return INTERVAL_OPTIONS.includes(value) ? value : DEFAULT_INTERVAL_MS
+  } catch {
+    return DEFAULT_INTERVAL_MS
+  }
+}
+
+function saveInterval(profileId: string, value: number): void {
+  try {
+    window.localStorage.setItem(intervalStorageKey(profileId), String(value))
+  } catch {
+    // Storage unavailable: keep the selection in memory for this mount.
+  }
 }
 
 function Sparkline({
@@ -120,7 +142,7 @@ function Meter({ value, level }: { value: number; level: 'ok' | 'warn' | 'critic
   )
 }
 
-export function MetricsPanel({ profileId }: MetricsPanelProps) {
+export function MetricsPanel({ profileId, active = true }: MetricsPanelProps) {
   const snapshot = useAppStore((state) => state.metrics[profileId])
   const history = useAppStore((state) => state.history[profileId])
   const metricsError = useAppStore((state) => state.metricsErrors[profileId])
@@ -128,7 +150,10 @@ export function MetricsPanel({ profileId }: MetricsPanelProps) {
   const profiles = useAppStore((state) => state.profiles)
   const setMetricsError = useAppStore((state) => state.setMetricsError)
   const pushToast = useAppStore((state) => state.pushToast)
-  const [interval, setIntervalMs] = useState(2_000)
+  const [interval, setIntervalMs] = useState(() => loadInterval(profileId))
+  const [pageVisible, setPageVisible] = useState(
+    () => document.visibilityState === 'visible',
+  )
   const [killTarget, setKillTarget] = useState<ProcessInfo | null>(null)
   const [killSignal, setKillSignal] = useState<'TERM' | 'INT' | 'KILL'>('TERM')
   const [killBusy, setKillBusy] = useState(false)
@@ -155,6 +180,7 @@ export function MetricsPanel({ profileId }: MetricsPanelProps) {
   const [injectCommand, setInjectCommand] = useState('')
   const [stalled, setStalled] = useState(false)
   const lastUpdateRef = useRef(Date.now())
+  const restartDelayRef = useRef(12_000)
 
   const [monitorTarget, setMonitorTarget] = useState<Pm2Process | null>(null)
   const [details, setDetails] = useState<ProcessDetails | null>(null)
@@ -288,17 +314,28 @@ export function MetricsPanel({ profileId }: MetricsPanelProps) {
     (state) => state.metrics[profileId]?.timestamp ?? null,
   )
 
+  const collecting = active && pageVisible
+
+  useEffect(() => {
+    const onChange = () => setPageVisible(document.visibilityState === 'visible')
+    document.addEventListener('visibilitychange', onChange)
+    return () => document.removeEventListener('visibilitychange', onChange)
+  }, [])
+
   useEffect(() => {
     lastUpdateRef.current = Date.now()
+    restartDelayRef.current = 12_000
     setStalled(false)
   }, [snapshotStamp])
 
-  // Watchdog: if the backend watcher dies or the SSH link stalls, the panel used to
-  // freeze on the last sample. Restart the collector when no update arrives.
+  // Watchdog: if the backend watcher dies or the SSH link stalls, restart the
+  // collector with backoff. Paused while the tab or window is not visible.
   useEffect(() => {
+    if (!collecting) return
     const timer = window.setInterval(() => {
-      if (Date.now() - lastUpdateRef.current < 12_000) return
+      if (Date.now() - lastUpdateRef.current < restartDelayRef.current) return
       lastUpdateRef.current = Date.now()
+      restartDelayRef.current = Math.min(restartDelayRef.current * 2, 60_000)
       setStalled(true)
       void monitorService
         .stop(profileId)
@@ -306,7 +343,7 @@ export function MetricsPanel({ profileId }: MetricsPanelProps) {
         .catch(() => undefined)
     }, 5_000)
     return () => window.clearInterval(timer)
-  }, [profileId, interval])
+  }, [profileId, interval, collecting])
 
   const runPm2Action = async () => {
     if (!pm2Target) return
@@ -379,36 +416,41 @@ export function MetricsPanel({ profileId }: MetricsPanelProps) {
   }
 
   useEffect(() => {
-    let active = true
+    if (!collecting) {
+      setStarting(false)
+      return
+    }
+    let mounted = true
+    lastUpdateRef.current = Date.now()
     setStarting(true)
     monitorService
       .start(profileId, interval)
       .then(() => {
-        if (!active) {
+        if (!mounted) {
           void monitorService.stop(profileId)
           return null
         }
         return monitorService.snapshot(profileId)
       })
       .then((sample) => {
-        if (active && sample) {
+        if (mounted && sample) {
           useAppStore.getState().setMetrics(profileId, sample)
         }
       })
       .catch((error) => {
-        if (active) setMetricsError(profileId, String(error))
+        if (mounted) setMetricsError(profileId, String(error))
       })
       .finally(() => {
-        if (active) setStarting(false)
+        if (mounted) setStarting(false)
       })
 
     return () => {
-      active = false
+      mounted = false
       void monitorService.stop(profileId)
     }
     // nonce forces a collector restart when the user presses refresh
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [profileId, interval, nonce])
+  }, [profileId, interval, nonce, collecting])
 
   const cpu = snapshot?.cpuTotal ?? 0
   const memPercent = percent(snapshot?.memUsedKb ?? 0, snapshot?.memTotalKb ?? 0)
@@ -466,7 +508,11 @@ export function MetricsPanel({ profileId }: MetricsPanelProps) {
             <span>interval</span>
             <select
               value={interval}
-              onChange={(event) => setIntervalMs(Number(event.target.value))}
+              onChange={(event) => {
+                const value = Number(event.target.value)
+                setIntervalMs(value)
+                saveInterval(profileId, value)
+              }}
             >
               <option value={1000}>1s</option>
               <option value={2000}>2s</option>

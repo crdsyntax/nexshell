@@ -370,10 +370,18 @@ pub async fn monitor_start(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> AppResult<()> {
+    let profile = state.profiles.get(&profile_id)?;
+    let host_key = format!("{}@{}:{}", profile.username, profile.host, profile.port);
     let pool = state.pools.pool(&profile_id).await?;
     state
         .metrics
-        .start(&profile_id, pool, app, interval_ms.unwrap_or(2_000))
+        .start(
+            &profile_id,
+            &host_key,
+            pool,
+            app,
+            interval_ms.unwrap_or(5_000),
+        )
         .await
 }
 
@@ -1373,7 +1381,7 @@ pub async fn alerts_start(
     let profile = state.profiles.get(&profile_id)?;
     state
         .alerts
-        .start(&profile, &state.pools, app, interval_secs)
+        .start(&profile, &state.pools, &state.metrics, app, interval_secs)
         .await?;
     state.audit.log(
         AuditEvent::new("alert", "start", "success")
